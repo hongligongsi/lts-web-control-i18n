@@ -1,0 +1,13 @@
+# Don't commit LTS binaries pulled via separate process
+*.bin
+*.hex
+
+# Backup files
+*.bak
+
+# OS
+.DS_Store
+
+# Editor
+*.swp
+.vscode/
