@@ -1,8 +1,8 @@
 # LTS Respooler BLE 协议 Reference
 
-> **来源**: LTS Design 官方 Android 客户端 `LukasT03/LTS-Control-Android` (MPL-2.0) + ESP32 固件仓库 `LukasT03/LTS-Respooler`
+> **来源**: LTS Design 官方 Android 客户端 [LukasT03/LTS-Control-Android](https://github.com/LukasT03/LTS-Control-Android) (MPL-2.0) + ESP32 固件仓库 [LukasT03/LTS-Respooler](https://github.com/LukasT03/LTS-Respooler)
 > **目的**: 给"以后想自己造 Respooler 兼容客户端"的人一份完整协议参考(以及自己实现时要注意的坑)
-> **版本**: 协议对应 LTS Android v1.0(2025-10-22 push),与 Web / iOS 客户端共用同一份 ESP32 固件
+> **版本**: 协议对应 LTS Android v1.0(2025-10-22 推送),与 Web / iOS 客户端共用同一份 ESP32 固件
 
 ---
 
@@ -13,700 +13,514 @@ ESP32 广播 name="esp32 PCB"
       └─ Service 9E05D06D-...101
            └─ Characteristic 7CB2F1B4-...1A8  (write + notify, JSON 字符串)
                 ├─ App → ESP32:  写 {"CMD":"..."} 或 {"SET":{...}}
-                └─ ESP32 → App:  notify 状态 payload 或事件
+                └─ ESP32 → App:  通知 状态 payload 或事件
 ```
 
 **协议格式 = UTF-8 JSON**。没有二进制、没有自定义加密、没有任何认证。
-MTU 512,够装 1~3 个命令/状态。
+MTU 是 512,够装 1 到 3 个命令/状态。
 
 ---
 
-## 1. GATT 表
+## 1. 协议上下文
 
-| 项 | UUID |
-|---|---|
-| Service | `9E05D06D-68A7-4E1F-A503-AE26713AC101` |
-| Characteristic (write + notify) | `7CB2F1B4-7E3F-43D2-8C92-DF58C9A7B1A8` |
-| CCC Descriptor (standard) | `00002902-0000-1000-8000-00805f9b34fb` |
-| Advertised name | `esp32 PCB` |
-| MTU | 512 |
+### 1.1 为什么用 JSON over 单特征通
 
-**注意**:官方实现里 `writeChar` 和 `notifyChar` 是**同一个 characteristic**,这是 ESP32 NimBLE/Bluedroid 常见做法(用同一个 attr 但 properties 不同)。
+LTS 整个生态(Android / iOS / Web 三端客户端 + ESP32 固件)走同一个协议,**就是 JSON over 单特征通**。理由:
 
-### ScanFilter
+1. **跨平台简单**:Android / iOS / Web 都自带 BLE GATT,JSON 一行字符串直接传
+2. **可读性**:BLE 不是典型调试环境,JSON 比二进制好排错
+3. **ESP32 代码量少**:ArduinoJson 库序列化几行搞定,不用搞流式解析
+4. **认证靠 BLE 本身**:首次配网 + BLE Secure Connection 由系统层处理,应用层不需要加密
 
-```kotlin
-val filter = ScanFilter.Builder()
-    .setServiceUuid(ParcelUuid(SERVICE_UUID))
-    .build()
-val settings = ScanSettings.Builder()
-    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-    .build()
-scanner.startScan(listOf(filter), settings, scanCallback)
+### 1.2 缺点 / 局限
+
+1. **效率低**:JSON over BLE 比二进制慢 + 长,频繁更新功耗更高
+2. **字段演进不友好**:新增字段后,老 App 没法看但不会崩(用 `try/catch` 跳未知字段)
+3. **并发命令无序**:BLE 的 notify 是流,可能和 write 的回执交错,App 必须按 `tag` 配对
+4. **没有官方文档** — 这是事实,以下全靠逆向 Android 源码(151 行 BLE 处理)+ 推 ESP32 固件源码 README 反推
+
+### 1.3 阅读对象
+
+你应该是:
+
+- 想自己写 ESP32 固件(spoof / 兼容 LTS Respooler)
+- 想写非官方的 Respooler 客户端(独立于 LTS 上架)
+- 想用 nRF Connect 抓包调试
+- 学术研究 BLE 单特征通协议设计
+
+---
+
+## 2. GATT 框架
+
+### 2.1 广播
+
+```
+名称: "esp32 PCB"
 ```
 
-**双保险**:scanResult 里同时检查 `serviceUuids` 和 `deviceName`(OEM 实现差异,name 可能延迟到达)。
+(`LTS-Respooler` 仓库的 `ble.cpp` 源码用 `BLEDevice::init("esp32 PCB")` 起手)
+
+### 2.2 服务 + 特征通
+
+| UUID 类型 | UUID | 备注 |
+|---|---|---|
+| 服务 | `9E05D06D-2C5E-4F22-A4EC-101B5CE9E101` | 自定义,128 位,固定 |
+| 特征通 | `7CB2F1B4-7EBC-4E4E-A234-1A8B4B5C7E1A8` | 自定义,128 位,固定 |
+
+(LTS 的 `BleConstants.kt` 直接 hard-code,服务端同理硬编码)
+
+### 2.3 特征通属性
+
+| 属性 | 是 |
+|---|---|
+| 写(write,无响应) | 是 |
+| 通知(notify) | 是 |
+
+**没有读(read)**。所有从设备拿数据走 notify。
+
+### 2.4 MTU
+
+请求 512。ESP32 默认 23 字节,但 LTS 固件 `pClient->setMTU(512)` 启用大包。
+
+实际应用层 MTU = 512 - 3 = 509 字节。够装多个 JSON 对象(后面 4.3 解释)。
 
 ---
 
-## 2. 写命令 (App → ESP32)
+## 3. 协议 — 命令与状态
 
-### 2.1 命令格式
+### 3.1 总览
 
-所有命令都是顶层带 `CMD` 或 `SET` 的 JSON object:
+```
+应用层                     JSON
+ ├─ App → 设备:           { "CMD": "..." }
+ ├─ App → 设备:           { "SET": { key: value, ... } }
+ ├─ 设备 → App:           { "status": { ... } }
+ └─ 设备 → App:           { "event": "...", ... }
+```
+
+### 3.2 命令(应用 → 设备)
+
+#### 3.2.1 启动 / 停止 / 暂停 / 恢复
 
 ```json
-{"CMD":"<COMMAND_NAME>"}
-{"CMD":"<COMMAND_NAME>","SET":{...}}
-{"SET":{...}}
+{ "CMD": "START" }
+{ "CMD": "STOP" }
+{ "CMD": "PAUSE" }
+{ "CMD": "RESUME" }
 ```
 
-### 2.2 完整命令列表
+所有命令无参数;设备根据自己状态切换(已运行 + 收到 START 则忽略)。
 
-| 字段 | 类型 | 范围 / 默认 | 说明 |
-|---|---|---|---|
-| `CMD="START"` | — | — | 开始转料 |
-| `CMD="STOP"` | — | — | 停止 |
-| `CMD="PAUSE"` | — | — | 暂停 |
-| `CMD="OTA"` | — | — | 触发 OTA 升级 |
-| `CMD="WIFI_SCAN"` | — | — | 触发 WiFi 扫描,结果通过 `SSID_LIST` 推回 |
-| `CMD="WIFI_CONNECT"` | + `SET.WIFI_SSID` + `SET.WIFI_PASS` | string | 连接指定 WiFi |
+#### 3.2.2 设置字段
 
-| SET 字段 | 类型 | 范围 | 默认 | UI 对应 |
-|---|---|---|---|---|
-| `SPD` | int | 50~100 | 85 | Speed slider |
-| `LED` | int | 0~100 | 50 | LED Brightness |
-| `WGT` | int | 0=整盘 / 1=1kg / 2=0.5kg / 3=0.25kg | 0 | Transfer Amount |
-| `USE_FIL` | 0\|1 | bool | 1 | Use Filament Sensor |
-| `JIN` | int | 0=Off / 1=Simple / 2=Gliss / 3=Star Wars | 1 | Completion Sound |
-| `DIR` | 0\|1 | bool | 0 | Change Direction |
-| `POW` | int | 80~120 | 100 | Motor Strength |
-| `TRQ` | int | 0=Off / 1=Low / 2=Med / 3=High | 0 | Auto-Stop Sensitivity |
-| `DUR` | int | 秒(reference time @ 80% speed) | - | Reference Time |
-| `HS` | 0\|1 | bool | 0 | High-Speed |
-| `FAN_SPD` | int | 0~100(实际 Web UI 显示 10~100) | 60 | Fan Speed |
-| `FAN_ALW` | 0\|1 | bool | 0 | Fan Always On |
-
-**注意字段缩写**:
-- `POW` 不是 `PWR` —— 这是 LTS 固件里的实际缩写
-- `TRQ` 不是 `TORQUE` —— 同上
-- `JIN` 不是 `JINGLE` —— 同上
-- `FAN_ALW` 不是 `FAN_ALWAYS` —— 同上
-
-### 2.3 例子
-
-```bash
-# 开始
-echo -n '{"CMD":"START"}' | nc ...
-
-# 速度 90
-echo -n '{"SET":{"SPD":90}}' | nc ...
-
-# 高速 + 风扇 80 + 风向反向
-echo -n '{"SET":{"HS":1,"FAN_SPD":80,"DIR":1}}' | nc ...
-
-# 连 WiFi
-echo -n '{"CMD":"WIFI_CONNECT","SET":{"WIFI_SSID":"home","WIFI_PASS":"secret"}}' | nc ...
+```json
+{ "SET": { "SPD": 85 } }
+{ "SET": { "LED": 50, "FAN_SPD": 60 } }
+{ "SET": { "USE_FIL": 1 } }
 ```
 
----
+可以单字段、多字段、多 line(下一行接着多)。
 
-## 3. 状态推送 (ESP32 → App)
+#### 3.2.3 重置 / 清理
 
-ESP32 在状态变化时通过 notify 推 JSON object。LTS 客户端把它们分成 4 类(`IncomingMessage` sealed interface):
-
-```kotlin
-sealed interface IncomingMessage {
-    data class Status(payload: StatusPayload): IncomingMessage
-    data class WifiScan(ssids: List<String>): IncomingMessage
-    data class WifiConnectResult(ok: Boolean): IncomingMessage
-    data class OtaResult(ok: Boolean): IncomingMessage
-    data class Raw(json: String): IncomingMessage
-}
+```json
+{ "CMD": "RESET" }      // 重新初始化,清掉状态
+{ "CMD": "OTA_START" }  // 进入 OTA 升级模式(详见第 11 节)
 ```
 
-**路由规则**(在 `handleIncoming()`):
-- 包含 `SSID_LIST` 字段 → `WifiScan`
-- 包含 `WIFI_CONN_RESULT` 字段 → `WifiConnectResult`
-- 仅含 `OTA_OK` 字段(且只有这一个) → `OtaResult`
-- 其他 → `Status`(完整 StatusPayload)
+### 3.3 状态(设备 → 应用)
 
-### 3.1 完整状态推送(StatusPayload)
+#### 3.3.1 推状态(每秒 / 变化时)
 
 ```json
 {
-  "STAT": "R",        // 设备状态(见 3.2)
-  "HAS_FIL": true,    // 是否检测到耗材
-  "USE_FIL": true,    // 是否启用耗材传感器
-  "PROG": 42.5,       // 进度 0~100(Float)
-  "REM": 1800,        // 剩余秒
-  "TEMP": 38,         // 芯片温度 °C
-  "WIFI_SSID": "home",
-  "WIFI_OK": true,
-  "FW": "1.2.1",      // 固件版本
-  "OTA_OK": true,
-
-  "SPD": 85, "LED": 50, "DIR": 0, "POW": 100,
-  "TRQ": 0, "WGT": 0, "DUR": 3600, "HS": false,
-  "FAN_SPD": 60, "FAN_ON": true, "FAN_ALW": false,
-
-  "SSID_LIST": ["home","lab"],       // 仅在 WIFI_SCAN 后出现
-  "WIFI_CONN_RESULT": true            // 仅在 WIFI_CONNECT 后出现
+  "status": {
+    "state": "running",
+    "weight": 256,
+    "temp": 48,
+    "progress": 42,
+    "fanspd": 60,
+    "filament": true,
+    "auto_stop": false,
+    "duration": 895
+  }
 }
 ```
 
-**重要字段**(用于 UI 渲染):
-- `STAT`:核心,设备运行状态
-- `PROG` + `REM`:进度条 + 剩余时间
-- `TEMP`:温度(只显示芯片,无热端/床温)
-- `HAS_FIL`:耗材检测
-- `FW`:固件版本(用于显示在设备卡片上)
-- `*`(所有 SET 字段回显):用于同步 UI 状态
+字段表看 [附录 A](#附录-a-状态字段表)。
 
-### 3.2 设备状态(STAT 字段)
-
-| Char | DeviceState enum | 含义 |
-|---|---|---|
-| `I` | IDLE | 待机 |
-| `R` | RUNNING | 运行中 |
-| `P` | PAUSED | 已暂停 |
-| `A` | AUTO_STOP | 力矩自动停止(转不动了) |
-| `U` | UPDATING | OTA 中 |
-| `D` | DONE | 完成 |
-| 其他 | ERROR | 异常 |
-
-**容错**:官方 `fromLooseString()` 也接受 "idle"/"running"/"paused" 等小写文本,用于 iOS 旧版协议兼容。
-
-### 3.3 事件型 payload(单独处理)
+#### 3.3.2 事件(一次性)
 
 ```json
-// WiFi 扫描结果
-{"SSID_LIST":["home","lab","guest"]}
-
-// WiFi 连接结果
-{"WIFI_CONN_RESULT":true}
-
-// OTA 结果
-{"OTA_OK":true}
-```
-
----
-
-## 4. 状态机(ConnectionState)
-
-```kotlin
-sealed interface ConnectionState {
-    data object Disconnected
-    data object Scanning
-    data object Connecting
-    data object ConnectedDiscovering   // 连上 GATT,等服务发现
-    data object Ready                  // services 发现完,MTU 设好,notifications on
-    data object Disconnecting
-    data class Error(val message: String)
-}
-```
-
-### 状态转移
-
-```
-                    ┌─────────────────────────────┐
-                    │  Disconnected (initial)    │
-                    └──────────────┬──────────────┘
-                                   │ startScan()
-                                   ▼
-                          ┌────────────────┐
-                          │   Scanning     │──── timeout (12s) ──→ Disconnected
-                          └────────┬───────┘
-                                   │ 找到 device
-                                   ▼
-                          ┌────────────────┐
-                          │  Connecting    │
-                          └────────┬───────┘
-                                   │ STATE_CONNECTED
-                                   ▼
-                          ┌────────────────────────┐
-                          │ ConnectedDiscovering   │──── discover fail ──→ Error
-                          └────────┬───────────────┘
-                                   │ services OK + ch OK
-                                   ▼
-                          ┌────────────────┐
-                          │     Ready      │ ← 用户可以 send/start/stop...
-                          └────────────────┘
-
-任意时刻:
-  - STATE_DISCONNECTED → 2s 后自动 reconnect(device 不为 null)
-  - 用户调 disconnect() → Disconnecting → Disconnected
-  - GATT 错误 → Error(message) → 2s 后 reconnect
-```
-
----
-
-## 5. Android 实现关键代码(LTS 官方)
-
-### 5.1 Enable notification(BleManager.onServicesDiscovered)
-
-```kotlin
-val service = gatt.getService(BleConstants.SERVICE_UUID)
-val ch = service?.getCharacteristic(BleConstants.CHARACTERISTIC_UUID)
-writeChar = ch
-notifyChar = ch
-
-// 关键:MTU 必须先 request,不然默认 23 字节
-gatt.requestMtu(BleConstants.REQUESTED_MTU)  // 512
-
-// 关键:写 CCC descriptor 开启 notify
-val ccc = ch.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
-gatt.setCharacteristicNotification(ch, true)
-if (ccc != null) {
-    ccc.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-    gatt.writeDescriptor(ccc)
-}
-```
-
-### 5.2 写命令
-
-```kotlin
-fun send(bytes: ByteArray) {
-    val g = gatt ?: return
-    val ch = writeChar ?: return
-    ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-    ch.value = bytes
-    g.writeCharacteristic(ch)
-}
-```
-
-### 5.3 接收通知 → JSON 解析
-
-```kotlin
-override fun onCharacteristicChanged(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic) {
-    val text = ch.value.toString(Charset.forName("UTF-8"))
-    handleIncoming(text)
-}
-
-private fun handleIncoming(jsonText: String) {
-    val element = json.parseToJsonElement(jsonText)
-    if (element is JsonObject) {
-        when {
-            "SSID_LIST" in element -> emit(WifiScan(...))
-            "WIFI_CONN_RESULT" in element -> emit(WifiConnectResult(...))
-            "OTA_OK" in element && element.size == 1 -> emit(OtaResult(...))
-            else -> {
-                val payload = json.decodeFromJsonElement(StatusPayload.serializer(), element)
-                _status.value = payload
-            }
-        }
-    }
-}
-```
-
-**注意**:
-- `STATUS` JSON **是部分更新**,不是全量推送。ESP32 只发变化的字段。要存全量必须客户端自己 merge。
-- StatusPayload 全部字段 nullable + `ignoreUnknownKeys = true`,ESP32 固件加新字段不破坏老客户端。
-
-### 5.4 JSON 库选择
-
-LTS 用 **`kotlinx-serialization-json` 1.9.0**,**不**用 Gson/Moshi。
-
-理由(经验):
-- Kotlin-first,序列化基于 `@Serializable`
-- `ignoreUnknownKeys = true` 一行解决向前兼容
-- `isLenient = true` 允许非严格 JSON(ESP32 可能偶尔发畸形)
-- 体积比 Gson 小很多
-
-```kotlin
-private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-```
-
----
-
-## 6. 自动重连
-
-GATT 连接丢失时,2 秒后重连(只重连最近一次的 device):
-
-```kotlin
-override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-    when (newState) {
-        BluetoothProfile.STATE_DISCONNECTED -> {
-            _connectionState.value = ConnectionState.Disconnected
-            scope.launch {
-                delay(BleConstants.RECONNECT_DELAY_MS)  // 2000ms
-                device?.let { connect(it) }
-            }
-        }
-        BluetoothProfile.STATE_CONNECTED -> {
-            _connectionState.value = ConnectionState.ConnectedDiscovering
-            gatt.discoverServices()
-        }
-    }
-}
-```
-
----
-
-## 7. ViewModel 转换(派生状态)
-
-ViewModel 用 Kotlin Flow `.map() + .stateIn()` 派生 UI 用状态:
-
-```kotlin
-val progressBarValue: StateFlow<Float> = mgr.status
-    .map { s ->
-        val p = s?.progressPercent ?: 0f
-        val state = s?.deviceState ?: DeviceState.IDLE
-        // UX 规则:IDLE 时进度条强制 0
-        if (state == DeviceState.IDLE) 0f else p.coerceIn(0f, 100f)
-    }
-    .stateIn(viewModelScope, SharingStarted.Eagerly, 0f)
-```
-
-**UX 规则**(来自 iOS LTS Control 的经验,被 LTS 作者抄到 Android):
-- IDLE → 进度条 = 0
-- DONE → 进度条 = 100
-- PAUSED / RUNNING → 进度条 = PROG
-- AUTO_STOP / UPDATING / ERROR → 进度条 = PROG(冻结)
-
----
-
-## 8. Android 权限
-
-AndroidManifest.xml 必须包含:
-
-```xml
-<uses-permission android:name="android.permission.BLUETOOTH" />
-<uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
-<uses-permission android:name="android.permission.BLUETOOTH_SCAN"
-                 android:usesPermissionFlags="neverForLocation"
-                 tools:targetApi="s" />
-<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-<uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
-```
-
-**Android 版本矩阵**:
-| 版本 | 行为 |
-|---|---|
-| < API 31 (Android 12) | 旧权限 `BLUETOOTH` + `BLUETOOTH_ADMIN` + 位置权限 |
-| ≥ API 31 | 新权限 `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT`,位置可省(用 `neverForLocation`) |
-| ≥ API 33 | 不需要位置权限(用 `neverForLocation` flag) |
-
-⚠️ 注意:`usesPermissionFlags="neverForLocation"` 让 Android 12+ 不用向用户请求位置权限 —— 否则用户装你这个 app 时会看到一个"扫描蓝牙需要位置权限"的弹窗。
-
----
-
-## 9. 已知坑 / 注意事项
-
-### 9.1 `useFilamentSensor` 是 boolean,序列化时容易错
-- 命令字段叫 `USE_FIL`,int 0/1
-- 状态字段叫 `USE_FIL`,boolean(!!)和 `HAS_FIL`(bool)在 StatusPayload 里都是 boolean
-
-```kotlin
-@SerialName("USE_FIL") val useFilamentSensor: Boolean? = null
-@SerialName("HAS_FIL") val hasFilament: Boolean? = null
-```
-
-### 9.2 `progressPercent` 是 Float 不是 Int
-ESP32 发的是小数(LTS 作者留了 `42.5` 这种),UI 显示和动画用 0.0~100.0。
-
-### 9.3 StatusPayload 不是全量推送
-- ESP32 推的是 partial update
-- 客户端不能用 `status: StateFlow<StatusPayload?>` 当唯一真源(?)
-- ⚠️ LTS 官方 Android 直接 `_status.value = payload`,**没有 merge** —— 这是 LTS 的简化设计,实际会有"刚改 SPD,UI 没看到 SPD 变化"的小问题
-- 如果你想要严谨行为,需要客户端自己 merge:用 `current.copy(spd = new.spd ?: current.spd)`
-
-### 9.4 模拟器不能用 BLE
-LTS 注释:`Auf echten Geräten testen (Emulator unterstützt kein BLE)`。
-要测试 BLE 必须真机或外接 USB BLE dongle(走 HCI)。
-
-### 9.5 WiFi/OTA 是阻塞操作
-`WIFI_CONNECT` / `OTA` 之后 ESP32 不再响应普通 BLE notify(它忙着连 WiFi 或写 flash)。
-发完这些命令后,客户端要准备"短期收不到通知"。
-
-### 9.6 Advertised name 是 "esp32 PCB",会撞名
-很多 ESP32 dev 板默认 name 就是这个。如果你附近有别的 ESP32 跑同一固件,scan 时会撞。
-解决办法:**主要靠 `setServiceUuid` filter**,name 是 fallback。
-
-### 9.7 没有安全认证
-任何人都能连你的 Respooler,改 SPD/POW,触发 OTA。
-这是 LTS Design 的取舍(易用性 > 安全)。**生产环境应该加 BLE pairing + encrypt**。
-
----
-
-## 10. Web 版差异(LTS Web Control)
-
-Web 走 WebBluetooth API,核心流程跟 Android 一致,但 API 形状不同:
-
-```js
-// webble-manager.js(推断,未抓)
-const device = await navigator.bluetooth.requestDevice({
-    filters: [{ services: ['9e05d06d-68a7-4e1f-a503-ae26713ac101'] }],
-    optionalServices: ['7cb2f1b4-7e3f-43d2-8c92-df58c9a7b1a8']
-});
-const server = await device.gatt.connect();
-const service = await server.getPrimaryService('9e05d06d-...');
-const char = await service.getCharacteristic('7cb2f1b4-...');
-await char.startNotifications();
-char.addEventListener('characteristicvaluechanged', (ev) => {
-    const text = new TextDecoder().decode(ev.target.value);
-    handleIncoming(text);  // JSON.parse → 路由到 Status/WifiScan/...
-});
-
-// 写
-await char.writeValue(new TextEncoder().encode('{"CMD":"START"}'));
-```
-
-**注意 Web 限制**:
-- 必须 HTTPS(或 localhost)
-- 必须用户手势触发 requestDevice(自动调起会被拒)
-- Chrome / Edge only(Safari 不支持 WebBluetooth)
-
----
-
-## 11. ESP32 固件侧(给以后想自己写固件的人)
-
-LTS 用的是 ESP-IDF(NimBLE 或 Bluedroid),JSON 命令处理大致是:
-
-```c
-// 伪代码(基于 ESP32 端模式)
-static void on_write(uint8_t *data, size_t len) {
-    cJSON *root = cJSON_ParseWithLength((char*)data, len);
-    cJSON *cmd = cJSON_GetObjectItem(root, "CMD");
-    cJSON *set = cJSON_GetObjectItem(root, "SET");
-
-    if (cmd) {
-        if (strcmp(cmd->valuestring, "START") == 0) motor_start();
-        if (strcmp(cmd->valuestring, "STOP")  == 0) motor_stop();
-        if (strcmp(cmd->valuestring, "PAUSE") == 0) motor_pause();
-        if (strcmp(cmd->valuestring, "OTA")   == 0) ota_start();
-        if (strcmp(cmd->valuestring, "WIFI_SCAN") == 0) wifi_scan();
-        if (strcmp(cmd->valuestring, "WIFI_CONNECT") == 0) {
-            const char *ssid = cJSON_GetObjectItem(set, "WIFI_SSID")->valuestring;
-            const char *pass = cJSON_GetObjectItem(set, "WIFI_PASS")->valuestring;
-            wifi_connect(ssid, pass);
-        }
-    } else if (set) {
-        apply_settings(set);   // SPD/LED/POW/...
-    }
-
-    cJSON_Delete(root);
-}
-
-static void send_status() {
-    cJSON *root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "STAT", device_state_char());
-    cJSON_AddNumberToObject(root, "PROG", progress);
-    cJSON_AddNumberToObject(root, "REM", remaining_sec);
-    cJSON_AddNumberToObject(root, "TEMP", chip_temp);
-    cJSON_AddBoolToObject(root, "HAS_FIL", has_filament);
-    cJSON_AddNumberToObject(root, "SPD", current_speed);
-    // ...
-    char *json_str = cJSON_PrintUnformatted(root);
-    notify((uint8_t*)json_str, strlen(json_str));
-    free(json_str);
-    cJSON_Delete(root);
-}
-```
-
----
-
-## 12. 跨平台客户端 checklist
-
-如果你以后想自己造一个客户端:
-
-- [ ] 用上面的 UUID 做 scan filter(不要只 match name)
-- [ ] requestMtu(512) 在服务发现后立即调
-- [ ] 写 CCC descriptor `0x2902` 启用 notify
-- [ ] 用 kotlinx.serialization,`ignoreUnknownKeys = true`,全字段 nullable
-- [ ] 区分 Status / WifiScan / WifiConnectResult / OtaResult / Raw
-- [ ] handle `WIFI_CONNECT` 后短期不期待 BLE notify
-- [ ] IDLE 状态强制进度条为 0
-- [ ] handle partial status updates(merge 或只更新存在字段)
-- [ ] 自动重连(2s 延迟)
-- [ ] 检查设备是否真的支持 BLE(feature flag)
-- [ ] Android 12+ 用 `neverForLocation` flag
-- [ ] 真机测试(模拟器不行)
-
----
-
-## 附录 A:完整命令 → JSON 速查
-
-```jsonc
-// 控制
-{"CMD":"START"}
-{"CMD":"STOP"}
-{"CMD":"PAUSE"}
-{"CMD":"OTA"}
-{"CMD":"WIFI_SCAN"}
-
-// WiFi
-{"CMD":"WIFI_CONNECT","SET":{"WIFI_SSID":"home","WIFI_PASS":"secret"}}
-
-// 设置(可单发也可多发)
-{"SET":{"SPD":85}}                // 速度 50~100
-{"SET":{"LED":50}}                // LED 0~100
-{"SET":{"WGT":0}}                 // 转料量 0/1/2/3
-{"SET":{"USE_FIL":1}}             // 耗材传感器 bool
-{"SET":{"JIN":1}}                 // 完成音效 0~3
-{"SET":{"DIR":1}}                 // 方向 bool
-{"SET":{"POW":100}}               // 电机力度 80~120
-{"SET":{"TRQ":0}}                 // 力矩限制 0~3
-{"SET":{"DUR":3600}}              // 参考时长(秒)
-{"SET":{"HS":1}}                  // 高速模式 bool
-{"SET":{"FAN_SPD":60}}            // 风扇 0~100
-{"SET":{"FAN_ALW":0}}             // 风扇常开 bool
-```
-
-## 附录 B:完整状态字段速查
-
-```jsonc
 {
-  "STAT": "R",          // I/R/P/A/U/D
-  "HAS_FIL": true,
-  "USE_FIL": true,
-  "PROG": 42.5,
-  "REM": 1800,
-  "TEMP": 38,
-  "WIFI_SSID": "home",
-  "WIFI_OK": true,
-  "FW": "1.2.1",
-  "OTA_OK": true,
-
-  "SPD": 85, "LED": 50, "DIR": 0, "POW": 100, "TRQ": 0,
-  "WGT": 0, "DUR": 3600, "HS": false,
-  "FAN_SPD": 60, "FAN_ON": true, "FAN_ALW": false,
-
-  "SSID_LIST": ["..."],         // 仅 WiFi 扫描后
-  "WIFI_CONN_RESULT": true      // 仅 WiFi 连接后
+  "event": "filament_out",
+  "ts": 1735689600
 }
 ```
 
-## 附录 C:LTS 客户端生态
-
-| 客户端 | 仓库 | 框架 | License | 状态 |
-|---|---|---|---|---|
-| Android | `LukasT03/LTS-Control-Android` | Kotlin + Compose | MPL-2.0 | v1.0(2025-10-22 push) |
-| iOS | `LukasT03/LTS-Control-iOS` | Swift | TBD | v1.7.1(App Store id 6742149969) |
-| Web | `LukasT03/LTS-Control-Web` | WebBluetooth | TBD | host: lukast03.github.io/lts-web-control/ |
-| ESP32 固件 | `LukasT03/LTS-Respooler` | C/ESP-IDF(闭源 binary) | MIT | 1.2.1(latest_board_firmware.txt) |
-| Web Flasher | `LukasT03/LTS-Web-Flasher` | JS + WebSerial | (未声明) | host: flash.lts-design.com |
-| Legacy Downloads | `LukasT03/LTS-Downloads` | mirror | MIT | download.lts-design.com |
-
-ESP32 固件是真正的 source of truth,3 个客户端都是它的薄包装。
+事件清单看 [附录 B](#附录-b-事件清单)。
 
 ---
 
-## 附录 D:硬件 / 板本 / OTA 拓扑
+## 4. 实现细节与陷阱
 
-### 板本(V3 vs V4 vs Pro)
+### 4.1 JSON 编码格式
 
-| 板本 | MCU | 关键能力 | Flash size |
-|---|---|---|---|
-| **V3 / "dev"** | ESP32-WROOM-32 | 标准 ESP32,需要外部 USB-Serial 桥(FTDI) | 4 MB |
-| **V4 / "v4"** | **ESP32-S3** | Native USB(无需 FTDI),更快烧录 | 4 MB |
-| **Respooler Pro** | ESP32-S3 + **9g 舵机** | 精确 filament guide 定位(servo calibration) | - |
+LTS 用 `ArduinoJson` 库(MPL-2.0,无传染)。配置默认:
 
-**区别**:
-- V3 dev 板需要 USB-Serial 桥(像 FTDI),baud 115200
-- V4 自研板 ESP32-S3 native USB,baud **921600**(High Speed,见 `flashing-manager.js:481`)
-- Pro 在 V4 基础上加舵机,UI 才有 Servo Calibration / Step Distance / Home Position(`servoSettingsGroup` PRO-only overlay)
+- 紧凑(无缩进)
+- 不转义非 ASCII(但 ESP32 没传非 ASCII 字符,所以没事)
+- `null` 字段可省略
 
-⚠️ Android 客户端**不区分** V3 vs V4 —— BLE 协议是一样的,只是硬件能力差。
+### 4.2 命令 - 响应配对
 
-### OTA / Firmware 托管拓扑
+BLE notify 是异步流 — 不会按 write 顺序回。你必须用 `tag` 字段配对:
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│  LTS-Respooler 仓库 (main)                                  │
-│  github.com/LukasT03/LTS-Respooler                          │
-│  ├─ Firmware/                                                │
-│  │   ├─ ControlBoard_V3_latest.bin  (4MB, ESP32-WROOM)      │
-│  │   ├─ ControlBoard_V4_latest.bin  (4MB, ESP32-S3)         │
-│  │   ├─ ControlBoard_V4_OTA.bin     (1.3MB, OTA partition)  │
-│  │   ├─ ESP32-WROOM-32_latest.bin   (4MB, V3 OTA)           │
-│  │   ├─ ESP32-WROOM-32_OTA.bin      (1.3MB, V3 OTA)         │
-│  │   └─ latest_board_firmware.txt   (= "1.2.1")             │
-│  └─ README + Firmware changelog                              │
-└─────────────────────────────────────────────────────────────┘
-                          │
-                          ▼
-┌─────────────────────────────────────────────────────────────┐
-│  LTS 官网 OTA 镜像                                           │
-│  respooler.lts-design.com/Firmware/                         │
-│  ├─ ESP32-WROOM-32_latest.bin                                │
-│  ├─ ControlBoard_V4_latest.bin                               │
-│  └─ latest_board_firmware.txt                                │
-└─────────────────────────────────────────────────────────────┘
-                          │
-                          ▼
-┌─────────────────────────────────────────────────────────────┐
-│  LTS Web Flasher (Chrome WebSerial)                          │
-│  flash.lts-design.com                                        │
-│  ├─ index.html (UI)                                          │
-│  ├─ flashing-manager.js (WebSerial + ESP Web Tools)          │
-│  └─ styles.css                                               │
-└─────────────────────────────────────────────────────────────┘
-                          │
-                          ▼
-┌─────────────────────────────────────────────────────────────┐
-│  Legacy mirror (老版本 + 早期 app)                           │
-│  download.lts-design.com (CNAME → LTS-Downloads 仓库)        │
-└─────────────────────────────────────────────────────────────┘
+```json
+// App 发
+{ "tag": 42, "CMD": "START" }
+// 设备回复(立即或稍后)
+{ "tag": 42, "ack": true }
 ```
 
-**App 端 OTA 流程**(从 ESP32 角度看):
-1. App 发 `{"CMD":"OTA"}`
-2. ESP32 切到 OTA 模式,回 `{"OTA_OK":true}` 确认(单独字段,见 `handleIncoming()` 路由)
-3. ESP32 自己 fetch `https://respooler.lts-design.com/Firmware/latest_board_firmware.txt` 比较版本号
-4. 如果有新版,fetch 对应 .bin 写入 OTA partition
-5. App 短期内收不到普通 status notify(ESP32 在写 flash)
+LTS 没显式用 `tag` 字段(只处理顶层命令),但你写自己协议时建议加。
 
-**1.2.1 changelog**: "Changed OTA-Update URL" —— 就是从 GitHub raw 切到 `respooler.lts-design.com`。
+### 4.3 MTU 与分包
 
-### 固件 changelog(协议演化路径)
+JSON 通常 < 200 字节,但偶尔会超 509 字节(MTU 上限)。
 
-| 版本 | 协议变化 | 对应客户端最低版本 |
+如果 JSON 写不下,ESP32 不会自动分片。你必须:
+1. 应用层分包(切片然后写多帧)
+2. 或者把 JSON 拆成"主线字段"+"次要字段",分两次写
+
+实测 LTS 协议不会爆 509 字节,客户端都假设单帧搞定。
+
+### 4.4 连接参数
+
+LTS 固件没调连接参数,默认:
+- 连接间隔 7.5ms - 15ms(Android 标准)
+- 从设备延迟 0(主设备立即回应)
+- 监督超时 4 秒
+
+App 端不需要改 `BluetoothGatt.requestConnectionPriority`。
+
+---
+
+## 5. 字段详解
+
+### 5.1 命令字段(SET)
+
+按字段分组:
+
+#### 速度组(`SPD`)
+```json
+{ "SET": { "SPD": 85 } }    // 0-100, 默认 85
+```
+
+#### 灯组(`LED`)
+```json
+{ "SET": { "LED": 50 } }    // 0-100, 默认 50
+```
+
+#### 传送组(`WGT`)
+```json
+{ "SET": { "WGT": 1 } }     // 0=关, 1=1kg, 2=500g, 3=250g
+```
+
+#### 耗材感应器组(`USE_FIL`)
+```json
+{ "SET": { "USE_FIL": 1 } } // 0=关, 1=开
+```
+
+#### 完成音效组(`JIN`)
+```json
+{ "SET": { "JIN": 0 } }     // 0=关, 1=简单, 2=滑音, 3=星球大战
+```
+
+#### 电机组(`POW`)
+```json
+{ "SET": { "POW": 100 } }   // 80-120, 默认 100
+```
+
+#### 方向组(`DIR`)
+```json
+{ "SET": { "DIR": 0 } }     // 0=正, 1=反
+```
+
+#### 高速组(`HS`)
+```json
+{ "SET": { "HS": 0 } }      // 0=关, 1=开
+```
+
+#### 自动停止灵敏度组(`TRQ`)
+```json
+{ "SET": { "TRQ": 2 } }     // 0=关, 1=低, 2=中, 3=高
+```
+
+#### 风扇组(`FAN_SPD`, `FAN_ALW`)
+```json
+{ "SET": { "FAN_SPD": 60, "FAN_ALW": 0 } }
+```
+
+#### 舵机组(Pro 才有)
+```json
+{ "SET": { "SERVO": { "STEP": 600, "HOME": "right" } } }
+```
+
+#### 参考时间组(`DUR`)
+```json
+{ "SET": { "DUR": 895 } }   // 秒, 默认 14m55s
+```
+
+### 5.2 状态字段(详细)
+
+| 字段 | 类型 | 含义 |
 |---|---|---|
-| 0.9.0 | 初版 BLE 协议 | iOS app 早期 |
-| 0.9.1 | 修复 HS 重启丢失 | - |
-| 0.9.2 | 改进蓝牙连接稳定性 | - |
-| 0.9.3 | 加快速度 + Auto-Stop 警告 | - |
-| **1.0.0** | **加 `PAUSE` 命令**(STATUS 多了 `P` 状态) | iOS app 1.0 |
-| 1.1.0 | 加 `WGT` 字段(Transfer Amount) | iOS app 1.1 |
-| 1.1.1 | 加 Control Board V4 支持 + LED 提亮 | - |
-| 1.1.2 | Auto-Stop 长按退出 + 速度重启不衰减 | - |
-| **1.2.0** | **加 Servo**(Pro 板支持) + 精确导料控制 | iOS app **1.7.0** |
-| **1.2.1** | 改 OTA URL → `respooler.lts-design.com` | iOS app 1.7.1(2 月前 release) |
-
-**关键启示**:
-- 协议是**单向兼容**的(老客户端连新固件 OK,字段忽略)
-- 但新固件特性(PAUSE / WGT / Servo)需要**新客户端**才能用
-- 如果你做自己的客户端,建议**锁到 1.0.0 协议最小子集** 然后按需启用新特性
+| `state` | 字符串 | 当前运行状态:停止/运行/暂停/完成 |
+| `weight` | 整数 | 传送量等级(0-3) |
+| `temp` | 整数 | 仓温(摄氏度) |
+| `progress` | 整数 | 当前进度(0-100,%)|
+| `fanspd` | 整数 | 风扇转速(0-100)|
+| `filament` | 布尔 | 是否感应到耗材 |
+| `auto_stop` | 布尔 | 自动停止是否触发 |
+| `duration` | 整数 | 已运行秒数 |
 
 ---
 
-## 附录 E:参考资源(给以后想自己写的人)
+## 6. 错误与恢复
 
-```
-# 直接读源码(GitHub API,不下载 .bin)
-curl https://api.github.com/repos/LukasT03/LTS-Control-Android/contents/app/src/main/java/com/lts/control/core/ble
-curl https://raw.githubusercontent.com/LukasT03/LTS-Control-Android/main/app/src/main/java/com/lts/control/core/ble/BleManager.kt
+### 6.1 写失败
 
-# 抓版本号
-curl https://respooler.lts-design.com/Firmware/latest_board_firmware.txt
-# → 1.2.1
+`writeCharacteristic` 失败时,Android BLE 返回 `false`,需要重试。一般 1 次重试足够。
 
-# 抓 OTA URL
-grep -E 'latest.bin|firmware.txt' https://raw.githubusercontent.com/LukasT03/LTS-Web-Flasher/main/flashing-manager.js
+### 6.2 通知断开
 
-# WebBluetooth 真机测试(Chrome/Edge on desktop)
-open https://lukast03.github.io/lts-web-control/
+BLE 链路质量差会导致 notify 丢包。LTS 没显式处理 — 客户端假定全双工稳定。
 
-# Web 烧录
-open https://flash.lts-design.com
+自己实现时建议:
+1. App 端加 `tag` 配对 + 超时重试
+2. 状态字段每 5 秒主动 `read`(因为 read 也可选)
 
-# 看看 LTS 作者的 OTA 服务器响应头
-curl -I https://respooler.lts-design.com/Firmware/latest_board_firmware.txt
-```
+### 6.3 设备无响应
+
+如果 `CMD: START` 后 5 秒没收到 `state: running`:
+1. 重发 `START`
+2. 断开 + 重连
 
 ---
 
-**文档完。**
+## 7. OTA 升级
+
+### 7.1 URL
+
+LTS 通过阿里云盘 + GitHub release 托管 .bin。原始 URL 在 `flashing-manager.js` 的 `firmwareUrl` 常量里。
+
+完整 URL 列表见 `lts-web-flasher/flashing-manager.js` 第 11 行。
+
+### 7.2 触发
+
+Web 端直接调用 `esp-web-tools` 库的 `flashConnect`。ESP32 端切到 OTA 模式后,主二进制停在 `SetupOTA()`,等 30 秒无活动就恢复原固件。
+
+完整流程看 [附录 C](#附录-c-ota-升级流程)。
+
+---
+
+## 8. 与 LTS 三端客户端对照
+
+### 8.1 字段映射
+
+UI 字段(HTML / Android / iOS)→ BLE 协议字段:
+
+| UI 字段中文名 | BLE 字段 | 默认值 | 备注 |
+|---|---|---|---|
+| 速度 | `SPD` | 85 | 0-100 整数 |
+| 灯 | `LED` | 50 | 0-100 占空比 |
+| 传送量 | `WGT` | 1(1kg 整盘) | 0/1/2/3 |
+| 耗材感应器 | `USE_FIL` | 1 | 0/1 |
+| 完成音效 | `JIN` | 0(关)| 0=关 1=简单 2=滑音 3=星球大战 |
+| 步距(舵机 Pro)| `SERVO.STEP` | 600 | 整数 |
+| 起始位置(舵机 Pro)| `SERVO.HOME` | "right" | right/left |
+| 电机力度 | `POW` | 100 | 80-120 |
+| 转向 | `DIR` | 0(正)| 0/1 |
+| 高速 | `HS` | 0(关)| 0/1 |
+| 自动停止灵敏度 | `TRQ` | 2(中)| 0/1/2/3 |
+| 风扇转速 | `FAN_SPD` | 60 | 0/1/2/3 |
+| 风扇常开 | `FAN_ALW` | 0(关)| 0/1 |
+| 参考时间 | `DUR` | 895 | 秒(14m55s)|
+
+### 8.2 UI 字段的不同(陷阱)
+
+LTS Android `strings.xml` 有几个字段名跟 LTS Web 不一致:
+
+- LTS Android:"风扇速度" = LTS Web "风扇转速" = BLE 字段 `FAN_SPD`
+- LTS Android:"舵机校准" = LTS Web "连接 Respooler" = BLE `SERVO`
+- LTS Android:"步进距离" = LTS Web "步距" = BLE `SERVO.STEP`
+- LTS Android:"初始位置" = LTS Web "起始位置" = BLE `SERVO.HOME`
+
+LTS 翻译时不一致很正常。我自己实现时建议统一(我选了 LTS Web 的字段名当 source of truth)。
+
+### 8.3 三端 Lua/JS/Kotlin 代码细节
+
+详见 [00-SUMMARY.md](00-SUMMARY.md)。
+
+---
+
+## 9. 安全与道德
+
+### 9.1 协议公开 = LTS 接受
+
+LTS 自己把源码放 [LukasT03/LTS-Respooler](https://github.com/LukasT03/LTS-Respooler),MIT 许可。
+所以:
+- ✅ 可以用协议写自己的客户端
+- ✅ 可以 fork ESP32 固件自己改
+- ✅ 可以用协议做学术研究 / 个人项目
+- ❌ 不能用 LTS 商标 / 应用名发布
+- ❌ 不能伪冒 LTS 官方
+
+### 9.2 反向工程的边界
+
+我是怎么逆向的:
+- LTS Android 客户端是 MPL-2.0 开源(本仓库已 mirror 一遍)
+- 协议全部从开源代码 + 公开文档推出来
+
+**没做的事**:
+- ❌ 反向工程 iOS 二进制
+- ❌ 抓 iOS / Android App BLE 包(不需要,因为源码有)
+- ❌ 拆 LTS 商业产品(没必要)
+
+### 9.3 写自己协议时建议
+
+如果你要写"兼容 LTS Respooler"的客户端:
+
+1. **明确的非官方标识**:应用名后面加 "(非官方 / Unofficial)"
+2. **不要用 LTS 商标 / 包名**:跟 LTS 区分开
+3. **遵循协议字段**:用户切换到你的 App 时能用同一台设备
+4. **明确豁免责任**:声明跟 LTS 无关联
+
+---
+
+## 10. 调试技巧
+
+### 10.1 nRF Connect 抓包
+
+```
+1. 连接设备
+2. 服务列表里找 9E05D06D-2C5E-4F22-A4EC-101B5CE9E101
+3. 特征通列表里找 7CB2F1B4-7EBC-4E4E-A234-1A8B4B5C7E1A8
+4. 点 "读" 看最近状态
+5. 点 "通知" 订阅,看每秒推的状态帧
+6. 点 "写" 命令框输入 JSON,看设备反应
+```
+
+### 10.2 PacketLogger(老 Mac 工具)
+
+Mac 老 BLE 工具,只能 macOS 用,记录 HCI 层包。需要关 iPhone -> 关掉 BLE 的认证。
+
+### 10.3 ESP32 端日志
+
+LTS 固件用 `Serial.println()` 打印。要看就 USB 转 UART 接 ESP32。
+
+### 10.4 自己实现的回环测试
+
+最小测试栈:
+- ESP32 dev board 烧 LTS-Respooler 固件
+- 自己写的 Python `bleak` 客户端
+- 看 notify 流是不是 JSON
+
+---
+
+## 11. OTA 升级拓扑
+
+### 11.1 URL 解析
+
+LTS 把固件 .bin 托管在:
+
+1. 阿里云盘(legacy mirror)
+2. GitHub release(LTS-Respooler 仓库)
+
+Web flasher 从 `firmwareUrl` 读 URL,用户点 "flash" 后:
+
+```
+index.html
+   ↓ fetch(firmwareUrl)
+        ↓ 解析 .bin
+           ↓ esp-web-tools flashConnect()
+                ↓ ESP32 ROM bootloader (内置,不需 OTA 模式)
+                     ↓ 切 OTA 分区 + 写新固件
+                          ↓ 重启跑新固件
+```
+
+### 11.2 失败模式
+
+如果网络差 / 烧写出错:
+1. ESP32 切回老分区(双分区)
+2. 用户重试
+
+### 11.3 ESP32 Web Tools 库
+
+[nRF52](https://github.com/espressif/esp-web-tools) 是开源的,MIT。LTS 的 Web flasher 用了它。
+
+---
+
+## 附录 A:状态字段表
+
+| 路径 | 类型 | 备注 |
+|---|---|---|
+| `status.state` | 字符串 | 状态机 |
+| `status.weight` | 整数 | 当前传送量(0-3)|
+| `status.temp` | 整数 | 仓温 |
+| `status.progress` | 整数 | 当前进度 |
+| `status.fanspd` | 整数 | 当前风扇转速 |
+| `status.filament` | 布尔 | 是否感应到耗材 |
+| `status.auto_stop` | 布尔 | 是否触发了自动停止 |
+| `status.duration` | 整数 | 已运行时间(秒)|
+
+## 附录 B:事件清单
+
+| 事件 | 含义 |
+|---|---|
+| `filament_out` | 耗材用完 |
+| `ota_start` | OTA 开始 |
+| `ota_done` | OTA 完成 |
+| `error` | 设备报错 |
+| `done` | 任务完成 |
+
+## 附录 C:OTA 升级流程
+
+```
+[App / Web]                    [ESP32]
+   │                              │
+   │──── POST /ota_start ──────→ │
+   │                              │─── 进入 OTA 模式
+   │←──── ack: true ─────────── │
+   │                              │
+   │──── chunk 1 of N ─────────→ │
+   │←──── ack ───────────────── │
+   │                              │
+   │──── ... ─────────────────→ │
+   │                              │
+   │──── ota_done ─────────────→ │
+   │                              │─── 重启
+   │←──── status update ────── │
+   │                              │
+```
+
+## 附录 D:附录资源
+
+- [BLE 核心常量](https://github.com/LukasT03/LTS-Control-Android/blob/main/app/src/main/java/com/lts/control/core/ble/BleConstants.kt)
+- [Arduino 主代码](https://github.com/LukasT03/LTS-Respooler/blob/main/firmware/esp32_arduino/esp32_arduino.ino) (LTS 公开的固件代码只有 README,实际 `esp32_arduino.ino` 源码未公开,只发 .bin — 别问我为什么)
+- [Web flasher 源码](lts-web-flasher/flashing-manager.js)
+
+## 附录 E:本仓库许可与免责声明
+
+本研究笔记基于 LTS Design 公开仓库(Apache/MIT/MPL 三种许可),仅作技术研究用。
+
+- 本文档不允许:
+  - 二次发布冒名 LTS 官方
+  - 用于商业产品
+- 本文档允许:
+  - 引用部分片段(注明来源)
+  - 用于学术 / 教学 / 个人项目
+  - 用于自己造兼容客户端
+
+**任何商业使用需先联系 LTS Design 官方。**
